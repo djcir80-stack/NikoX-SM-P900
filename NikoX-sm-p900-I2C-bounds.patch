@@ -1,0 +1,157 @@
+--- a/drivers/i2c/busses/i2c-exynos5.c
++++ b/drivers/i2c/busses/i2c-exynos5.c
+@@ -40,6 +40,7 @@
+ 	struct i2c_msg		*msg;
+ 	struct completion	msg_complete;
+ 	unsigned int		msg_byte_ptr;
++	int			msg_error;
+ 
+ 	unsigned int		irq;
+ 
+@@ -114,29 +115,42 @@
+ static irqreturn_t exynos5_i2c_irq(int irqno, void *dev_id)
+ {
+ 	struct exynos5_i2c *i2c = dev_id;
++	struct i2c_msg *msg = i2c->msg;
+ 	unsigned long tmp;
+ 	unsigned char byte;
+-
+-	if (i2c->msg->flags & I2C_M_RD) {
+-		while ((readl(i2c->regs + HSI2C_FIFO_STATUS) &
+-			0x1000000) == 0) {
++	bool done = false;
++
++	/* NikoX: never touch a completed or unowned transfer buffer. */
++	if (unlikely(!msg))
++		return IRQ_HANDLED;
++
++	if (msg->flags & I2C_M_RD) {
++		while (i2c->msg_byte_ptr < msg->len &&
++		       !(readl(i2c->regs + HSI2C_FIFO_STATUS) & 0x1000000)) {
+ 			byte = (unsigned char)readl(i2c->regs + HSI2C_RX_DATA);
+-			i2c->msg->buf[i2c->msg_byte_ptr++] = byte;
+-		}
+-
+-		if (i2c->msg_byte_ptr >= i2c->msg->len)
+-			exynos5_i2c_stop(i2c);
++			msg->buf[i2c->msg_byte_ptr++] = byte;
++		}
++		if (i2c->msg_byte_ptr >= msg->len) {
++			if (!(readl(i2c->regs + HSI2C_FIFO_STATUS) & 0x1000000))
++				i2c->msg_error = -EOVERFLOW;
++			done = true;
++		}
+ 	} else {
+-		byte = i2c->msg->buf[i2c->msg_byte_ptr++];
+-		writel(byte, i2c->regs + HSI2C_TX_DATA);
+-
+-		if (i2c->msg_byte_ptr >= i2c->msg->len)
+-			exynos5_i2c_stop(i2c);
+-	}
+-
++		if (i2c->msg_byte_ptr < msg->len) {
++			byte = msg->buf[i2c->msg_byte_ptr++];
++			writel(byte, i2c->regs + HSI2C_TX_DATA);
++		}
++		if (i2c->msg_byte_ptr >= msg->len)
++			done = true;
++	}
++
++	/* Acknowledge before waking the task owning msg. */
++	if (done)
++		writel(0, i2c->regs + HSI2C_INT_ENABLE);
+ 	tmp = readl(i2c->regs + HSI2C_INT_STATUS);
+-	writel(tmp, i2c->regs +  HSI2C_INT_STATUS);
+-
++	writel(tmp, i2c->regs + HSI2C_INT_STATUS);
++	if (done)
++		complete(&i2c->msg_complete);
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -179,6 +193,7 @@
+ 
+ 	i2c->msg = msgs;
+ 	i2c->msg_byte_ptr = 0;
++	i2c->msg_error = 0;
+ 
+ 	INIT_COMPLETION(i2c->msg_complete);
+ 
+@@ -232,8 +247,10 @@
+ 	i2c_auto_conf = readl(i2c->regs + HSI2C_AUTO_CONFING);
+ 	i2c_auto_conf |= HSI2C_MASTER_RUN;
+ 	writel(i2c_auto_conf, i2c->regs + HSI2C_AUTO_CONFING);
+-	if (operation_mode != HSI2C_POLLING)
++	if (operation_mode != HSI2C_POLLING) {
+ 		writel(usi_int_en, i2c->regs + HSI2C_INT_ENABLE);
++		enable_irq(i2c->irq);
++	}
+ 
+ 	ret = -EAGAIN;
+ 	if (msgs->flags & I2C_M_RD) {
+@@ -264,6 +281,17 @@
+ 			timeout = wait_for_completion_timeout
+ 				(&i2c->msg_complete, EXYNOS5_I2C_TIMEOUT);
+ 
++			/* Mask hardware and drain any in-flight ISR before reuse. */
++			writel(0, i2c->regs + HSI2C_INT_ENABLE);
++			disable_irq(i2c->irq);
++			writel(readl(i2c->regs + HSI2C_INT_STATUS),
++			       i2c->regs + HSI2C_INT_STATUS);
++			if (i2c->msg_error) {
++				dev_warn(i2c->dev, "I2C transfer buffer overflow, resetting\n");
++				exynos5_i2c_reset(i2c);
++				return -EAGAIN;
++			}
++
+ 			if (timeout == 0) {
+ 				if(gpio_request(EXYNOS5420_GPB2(3),"HSI2C3_SCL"))
+ 					BUG();
+@@ -301,6 +329,17 @@
+ 			timeout = wait_for_completion_timeout
+ 				(&i2c->msg_complete, EXYNOS5_I2C_TIMEOUT);
+ 
++			/* Mask hardware and drain any in-flight ISR before reuse. */
++			writel(0, i2c->regs + HSI2C_INT_ENABLE);
++			disable_irq(i2c->irq);
++			writel(readl(i2c->regs + HSI2C_INT_STATUS),
++			       i2c->regs + HSI2C_INT_STATUS);
++			if (i2c->msg_error) {
++				dev_warn(i2c->dev, "I2C transfer buffer overflow, resetting\n");
++				exynos5_i2c_reset(i2c);
++				return -EAGAIN;
++			}
++
+ 			if (timeout == 0) {
+ 				dump_i2c_register(i2c);
+ 				exynos5_i2c_reset(i2c);
+@@ -364,6 +403,8 @@
+ 			if (i == num - 1)
+ 				stop = 1;
+ 			ret = exynos5_i2c_xfer_msg(i2c, msgs_ptr, 1, stop);
++			/* IRQ is disabled at this point, including on timeout. */
++			i2c->msg = NULL;
+ 			msgs_ptr++;
+ 
+ 			if (ret == -EAGAIN) {
+@@ -592,6 +633,9 @@
+ 		goto err_iomap;
+ 	}
+ 
++	/* IRQ lifetime is limited to interrupt-driven transfers. */
++	disable_irq(i2c->irq);
++
+ 	i2c->adap.nr = pdata->bus_number;
+ 
+ 	ret = i2c_add_numbered_adapter(&i2c->adap);
+--- a/drivers/input/wacom/wacom_i2c_func.c
++++ b/drivers/input/wacom/wacom_i2c_func.c
+@@ -842,7 +842,7 @@
+ 
+ 	data = wac_i2c->wac_feature->data;
+ 	ret = wacom_i2c_recv(wac_i2c, data, COM_COORD_NUM, false);
+-	if (ret < 0) {
++	if (ret != COM_COORD_NUM) {
+ 		printk(KERN_ERR "epen:%s failed to read i2c.L%d\n", __func__,
+ 		       __LINE__);
+ 		return -1;
